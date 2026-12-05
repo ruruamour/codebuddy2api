@@ -3,6 +3,7 @@ package app
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -27,6 +28,9 @@ type CatalogModel struct {
 	SupportsImages  bool   `json:"supports_images,omitempty"`
 	Enabled         bool   `json:"enabled"`
 	SortOrder       int    `json:"sort_order"`
+	// UpstreamModel 非空时，这个 ID 只是对外别名：请求里的 model 会换成它再转发，
+	// 响应里再换回客户端请求的名字。空表示原样转发。
+	UpstreamModel string `json:"upstream_model,omitempty"`
 
 	// Types 是「哪些账号类型提供这个模型」，每次列表时算出来，不持久化。
 	// 面板靠它提示「这个模型启用了但没有任何渠道能接」——那种配置只会在
@@ -44,6 +48,7 @@ CREATE TABLE IF NOT EXISTS model_catalog (
   supports_images INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 1,
   sort_order INTEGER NOT NULL DEFAULT 0,
+  upstream_model TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );`
@@ -115,10 +120,10 @@ func (s *Store) seedCatalog(enabledSeed []string) error {
 		}
 		if _, err := tx.Exec(`
 INSERT INTO model_catalog (id, name, credits, max_input_tokens, max_output_tokens,
-                           supports_images, enabled, sort_order, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                           supports_images, enabled, sort_order, upstream_model, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			item.ID, name, item.Credits, item.MaxInputTokens, item.MaxOutputTokens,
-			boolToInt(item.SupportsImages), boolToInt(isEnabled), index, timestamp, timestamp); err != nil {
+			boolToInt(item.SupportsImages), boolToInt(isEnabled), index, nil, timestamp, timestamp); err != nil {
 			return err
 		}
 	}
@@ -129,7 +134,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 func (s *Store) ListCatalog() ([]CatalogModel, error) {
 	rows, err := s.db.Query(`
 SELECT id, name, COALESCE(credits, ''), max_input_tokens, max_output_tokens,
-       supports_images, enabled, sort_order
+       supports_images, enabled, sort_order, COALESCE(upstream_model, '')
 FROM model_catalog ORDER BY sort_order, id`)
 	if err != nil {
 		return nil, err
@@ -140,7 +145,7 @@ FROM model_catalog ORDER BY sort_order, id`)
 		var item CatalogModel
 		var supportsImages, enabled int
 		if err := rows.Scan(&item.ID, &item.Name, &item.Credits, &item.MaxInputTokens,
-			&item.MaxOutputTokens, &supportsImages, &enabled, &item.SortOrder); err != nil {
+			&item.MaxOutputTokens, &supportsImages, &enabled, &item.SortOrder, &item.UpstreamModel); err != nil {
 			return nil, err
 		}
 		item.SupportsImages = supportsImages != 0
@@ -178,11 +183,15 @@ func (s *Store) UpsertCatalogModel(item CatalogModel) error {
 	if name == "" {
 		name = id
 	}
+	upstreamModel := strings.TrimSpace(item.UpstreamModel)
+	if err := s.validateUpstreamModel(id, upstreamModel); err != nil {
+		return err
+	}
 	timestamp := now()
 	_, err := s.db.Exec(`
 INSERT INTO model_catalog (id, name, credits, max_input_tokens, max_output_tokens,
-                           supports_images, enabled, sort_order, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           supports_images, enabled, sort_order, upstream_model, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   name = excluded.name,
   credits = excluded.credits,
@@ -191,9 +200,11 @@ ON CONFLICT(id) DO UPDATE SET
   supports_images = excluded.supports_images,
   enabled = excluded.enabled,
   sort_order = excluded.sort_order,
+  upstream_model = excluded.upstream_model,
   updated_at = excluded.updated_at`,
 		id, name, strings.TrimSpace(item.Credits), item.MaxInputTokens, item.MaxOutputTokens,
-		boolToInt(item.SupportsImages), boolToInt(item.Enabled), item.SortOrder, timestamp, timestamp)
+		boolToInt(item.SupportsImages), boolToInt(item.Enabled), item.SortOrder,
+		nullableModel(upstreamModel), timestamp, timestamp)
 	return err
 }
 
@@ -317,4 +328,82 @@ func (s *Store) DeleteCatalogWhere(shouldDelete func(id string) bool) ([]string,
 		deleted = append(deleted, item.ID)
 	}
 	return deleted, nil
+}
+
+// validateUpstreamModel 保证映射的目标是一张真实的、自己没有再映射的模型。
+// 空值是「不映射」，直接放行。目标可以是停用的：别名启用后就是它的对外入口。
+func (s *Store) validateUpstreamModel(id string, upstreamModel string) error {
+	if upstreamModel == "" {
+		return nil
+	}
+	if !validModelID(upstreamModel) {
+		return &ValidationError{Message: "invalid upstream model: " + upstreamModel}
+	}
+	if strings.EqualFold(id, upstreamModel) {
+		return &ValidationError{Message: "模型不能映射到自己"}
+	}
+	catalog, err := s.ListCatalog()
+	if err != nil {
+		return err
+	}
+	var target *CatalogModel
+	for i := range catalog {
+		if catalog[i].ID == upstreamModel {
+			target = &catalog[i]
+			break
+		}
+	}
+	if target == nil {
+		return &ValidationError{Message: "映射目标不在模型表里：" + upstreamModel}
+	}
+	if target.UpstreamModel != "" {
+		return &ValidationError{Message: "映射目标本身也是别名，不能套娃：" + upstreamModel}
+	}
+	return nil
+}
+
+func nullableModel(value string) any {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+// resolveModelAlias 把客户端请求的模型名解析成真正要转发给上游的模型。
+//
+// 没有映射时原样返回。有映射时做三件事：
+//   - 对外名字必须是已启用的模型，否则调用方根本不该知道这个别名；
+//   - 映射不能套娃，目标必须是一张没有再映射的行；
+//   - 目标必须存在。不要求目标本身启用：别名就是它的对外入口，
+//     目标停用可以避免 /v1/models 里同时出现 hy4 和 hy4free。
+func (s *Store) resolveModelAlias(requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return "", nil
+	}
+	catalog, err := s.ListCatalog()
+	if err != nil {
+		return "", err
+	}
+	byID := make(map[string]CatalogModel, len(catalog))
+	for _, item := range catalog {
+		byID[item.ID] = item
+	}
+	item, ok := byID[requested]
+	if !ok || item.UpstreamModel == "" {
+		return requested, nil
+	}
+	if !item.Enabled {
+		return "", fmt.Errorf("model is not enabled: %s", requested)
+	}
+	targetID := strings.TrimSpace(item.UpstreamModel)
+	target, ok := byID[targetID]
+	if !ok {
+		return "", fmt.Errorf("model %s maps to unknown model %s", requested, targetID)
+	}
+	if target.UpstreamModel != "" {
+		return "", fmt.Errorf("model %s maps to %s, which is itself an alias", requested, targetID)
+	}
+	return target.ID, nil
 }

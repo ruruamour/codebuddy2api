@@ -375,10 +375,15 @@ const codeBuddySystemPrompt = "You are CodeBuddy Code."
 
 type StreamCallback func(wire []byte, state *StreamState) error
 
-func (c *UpstreamClient) StreamChat(ctx context.Context, account Account, requestBody map[string]any, callback StreamCallback) (*StreamState, error) {
+func (c *UpstreamClient) StreamChat(ctx context.Context, account Account, requestBody map[string]any, callback StreamCallback, responseModel ...string) (*StreamState, error) {
 	profile := c.ProfileFor(account)
 	payload := c.PreparePayload(requestBody, profile)
-	model := stringValue(requestBody["model"], stringValue(payload["model"], fallbackModel))
+	// 有映射时响应要用客户端请求的名字。这个名字不能放进 requestBody，
+	// PreparePayload 会把那份 map 原样转发给上游。
+	model := stringValue(payload["model"], fallbackModel)
+	if len(responseModel) > 0 && strings.TrimSpace(responseModel[0]) != "" {
+		model = strings.TrimSpace(responseModel[0])
+	}
 	state := &StreamState{
 		ResponseID: "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", ""),
 		Model:      model,
@@ -451,8 +456,8 @@ func (c *UpstreamClient) StreamChat(ctx context.Context, account Account, reques
 	return state, nil
 }
 
-func (c *UpstreamClient) CompleteChat(ctx context.Context, account Account, requestBody map[string]any) (map[string]any, *StreamState, error) {
-	state, err := c.StreamChat(ctx, account, requestBody, func(_ []byte, _ *StreamState) error { return nil })
+func (c *UpstreamClient) CompleteChat(ctx context.Context, account Account, requestBody map[string]any, responseModel ...string) (map[string]any, *StreamState, error) {
+	state, err := c.StreamChat(ctx, account, requestBody, func(_ []byte, _ *StreamState) error { return nil }, responseModel...)
 	if state == nil {
 		state = &StreamState{
 			ResponseID: "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", ""),

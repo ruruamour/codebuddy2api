@@ -468,6 +468,7 @@
       <p class="hint">
         对外 <code class="inline">/v1/models</code> 给出的就是这里勾选「启用」的模型。
         「提供方」为空说明这个模型启用了却没有任何渠道能接——请求打进来会直接失败。
+        「映射到」填了之后，客户端仍用这一行的 ID，转发时换成目标模型，响应里再换回来。
         <br />
         「从上游拉取」会读 <code class="inline">/v3/config</code> 并更新显示名、倍率、上下文、
         看图能力。<strong>勾选状态不会被改动</strong>，新拉到的模型一律是停用状态；
@@ -476,7 +477,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>启用</th><th>模型 ID</th><th>显示名</th><th>倍率</th><th>上下文</th><th>提供方</th><th></th>
+            <th>启用</th><th>模型 ID</th><th>显示名</th><th>映射到</th><th>倍率</th><th>上下文</th><th>提供方</th><th></th>
           </tr></thead>
           <tbody id="catalogRows"></tbody>
         </table>
@@ -484,6 +485,7 @@
       <form id="modelForm" class="grid" onsubmit="saveCatalogModel(event)" style="margin-top:14px">
         <label><div class="label">模型 ID</div><input name="id" placeholder="deepseek-v4.1-flash" required /></label>
         <label><div class="label">显示名</div><input name="name" placeholder="DeepSeek V4.1 Flash" /></label>
+        <label><div class="label">映射到</div><input name="upstream_model" placeholder="留空＝原样转发，例如 hy4free" /></label>
         <label><div class="label">积分倍率</div><input name="credits" placeholder="x0.29 credits" /></label>
         <label><div class="label">最大输入</div><input name="max_input_tokens" type="number" min="0" placeholder="200000" /></label>
         <label><div class="label">最大输出</div><input name="max_output_tokens" type="number" min="0" placeholder="48000" /></label>
@@ -963,6 +965,7 @@
              onchange="toggleModel('${esc(m.id)}', this.checked)" /></td>
         <td class="mono">${esc(m.id)}</td>
         <td>${esc(m.name || "")}</td>
+        <td class="mono">${m.upstream_model ? esc(m.upstream_model) : "—"}</td>
         <td>${esc(m.credits || "—")}</td>
         <td>${ctx}</td>
         <td>${providers}</td>
@@ -970,7 +973,7 @@
       </tr>`;
     });
     document.getElementById("catalogRows").innerHTML = rows.join("") ||
-      '<tr><td colspan="7" style="color:var(--ink-3)">模型表是空的</td></tr>';
+      '<tr><td colspan="8" style="color:var(--ink-3)">模型表是空的</td></tr>';
   }
   async function syncModels(reset) {
     if (reset) {
@@ -1025,6 +1028,7 @@
     const payload = {
       id,
       name: String(f.get("name") || "").trim() || id,
+      upstream_model: String(f.get("upstream_model") || "").trim(),
       credits: String(f.get("credits") || "").trim(),
       max_input_tokens: Number(f.get("max_input_tokens") || 0),
       max_output_tokens: Number(f.get("max_output_tokens") || 0),

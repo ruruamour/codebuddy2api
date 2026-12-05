@@ -287,6 +287,10 @@ CREATE TABLE IF NOT EXISTS settings (
 			return err
 		}
 	}
+	// 模型映射是后加的列。新建库的 DDL 已经带它，老库要在这里补上。
+	if err := s.ensureColumn("model_catalog", "upstream_model", "ALTER TABLE model_catalog ADD COLUMN upstream_model TEXT"); err != nil {
+		return err
+	}
 	return nil
 }
 

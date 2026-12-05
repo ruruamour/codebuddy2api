@@ -295,10 +295,25 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if ok := s.applyModelSettings(w, body); !ok {
 		return
 	}
-	if s.cfg.DebugRequests {
-		log.Printf("chat.request model=%v stream=%v keys=%v", body["model"], body["stream"], mapKeys(body))
+	// 别名解析放在准入之后、选号之前：对外名字负责「这个模型开没开」，
+	// 上游名字负责「哪个渠道接得住」。响应仍用客户端请求的名字。
+	publicModel := stringValue(body["model"], "")
+	upstreamModel, err := s.store.resolveModelAlias(publicModel)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_model")
+		return
 	}
-	requestedModel := stringValue(body["model"], "")
+	body["model"] = upstreamModel
+	// 不放进 body：PreparePayload 会把 body 原样拷给上游。
+	// 空字符串表示「没映射」，响应名就用上游模型名。
+	responseModel := ""
+	if upstreamModel != publicModel {
+		responseModel = publicModel
+	}
+	if s.cfg.DebugRequests {
+		log.Printf("chat.request model=%v upstream=%v stream=%v keys=%v", publicModel, upstreamModel, body["stream"], mapKeys(body))
+	}
+	requestedModel := upstreamModel
 	lease, err := s.pool.Acquire(requestedModel)
 	if err != nil {
 		status := http.StatusServiceUnavailable
@@ -317,11 +332,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	lease.Account = s.ensureUsableToken(lease.Account)
 	stream := boolValue(body["stream"])
 	if stream {
-		s.streamResponse(w, r.Context(), lease, body)
+		s.streamResponse(w, r.Context(), lease, body, responseModel)
 		return
 	}
 	defer s.pool.Release(lease)
-	response, state, err := s.upstream.CompleteChat(r.Context(), lease.Account, body)
+	response, state, err := s.upstream.CompleteChat(r.Context(), lease.Account, body, responseModel)
 	if err != nil {
 		s.recordFailure(lease.Account.ID, err)
 		writeUpstreamError(w, err)
@@ -333,7 +348,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (s *Server) streamResponse(w http.ResponseWriter, ctx context.Context, lease Lease, body map[string]any) {
+func (s *Server) streamResponse(w http.ResponseWriter, ctx context.Context, lease Lease, body map[string]any, responseModel ...string) {
 	defer s.pool.Release(lease)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -347,11 +362,11 @@ func (s *Server) streamResponse(w http.ResponseWriter, ctx context.Context, leas
 		if _, err := w.Write(wire); err != nil {
 			return err
 		}
-		if flusher != nil {
+			if flusher != nil {
 			flusher.Flush()
 		}
 		return nil
-	})
+	}, responseModel...)
 	if err != nil {
 		s.recordFailure(lease.Account.ID, err)
 		errorType := "proxy_error"

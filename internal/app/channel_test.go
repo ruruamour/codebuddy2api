@@ -404,3 +404,50 @@ func TestRoutes_SyncIsNotAModelID(t *testing.T) {
 func containsSubstring(haystack, needle string) bool {
 	return strings.Contains(haystack, needle)
 }
+
+func TestModelAliasResolvesToUpstreamAndRejectsChains(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.Bootstrap(cnConfig()); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	catalog, err := store.ListCatalog()
+	if err != nil || len(catalog) == 0 {
+		t.Fatalf("catalog: %v len=%d", err, len(catalog))
+	}
+	target := catalog[0]
+	alias := CatalogModel{ID: "hy4", Name: "Hy4", Enabled: true, SortOrder: 1000, UpstreamModel: target.ID}
+	if err := store.UpsertCatalogModel(alias); err != nil {
+		t.Fatalf("save alias: %v", err)
+	}
+	got, err := store.resolveModelAlias("hy4")
+	if err != nil || got != target.ID {
+		t.Fatalf("alias resolved to %q (%v), want %q", got, err, target.ID)
+	}
+	plain, err := store.resolveModelAlias(target.ID)
+	if err != nil || plain != target.ID {
+		t.Fatalf("plain model changed: %q %v", plain, err)
+	}
+
+	chain := CatalogModel{ID: "hy4-alias", Name: "chain", Enabled: true, UpstreamModel: "hy4"}
+	if err := store.UpsertCatalogModel(chain); err == nil {
+		t.Fatal("alias pointing at another alias should be rejected")
+	}
+	self := target
+	self.UpstreamModel = target.ID
+	if err := store.UpsertCatalogModel(self); err == nil {
+		t.Fatal("model mapping to itself should be rejected")
+	}
+}
+
+func TestAliasResponseUsesRequestedModelName(t *testing.T) {
+	state := &StreamState{ResponseID: "chatcmpl-test", Model: "hy4"}
+	chunk := map[string]any{"model": "hy4free", "choices": []any{}}
+	normalizeChunkForClient(chunk, state)
+	if chunk["model"] != "hy4" {
+		t.Fatalf("stream chunk model = %v, want requested alias", chunk["model"])
+	}
+	response := buildNonStreamResponse(state)
+	if response["model"] != "hy4" {
+		t.Fatalf("response model = %v, want requested alias", response["model"])
+	}
+}
